@@ -89,11 +89,37 @@ def interpolate(lat, lon, bearing, arc):
     return math.degrees(next_lat), (math.degrees(next_lon) + 180) % 360 - 180
 
 
-async def play_route(location, first_point, segments, stop, status, *, hold=False):
-    try:
+async def wait_active(seconds, stop, pause):
+    """Wait only while running; stopping also interrupts a paused wait."""
+    remaining = seconds
+    loop = asyncio.get_running_loop()
+    while remaining > 0 or (pause is not None and pause.is_set()):
         if stop.is_set():
             return False
+        paused = pause is not None and pause.is_set()
+        start = loop.time()
+        await asyncio.sleep(0.05 if paused else min(0.05, remaining))
+        if not paused and not (pause is not None and pause.is_set()):
+            remaining -= loop.time() - start
+    return not stop.is_set()
+
+
+async def play_route(location, first_point, segments, stop, status, *, hold=False,
+                     pause=None, jump_points=None, dwell_seconds=10):
+    try:
+        if not await wait_active(0, stop, pause):
+            return False
         await asyncio.wait_for(location.set(*first_point), timeout=8)
+        if jump_points is not None:
+            for index, point in enumerate(jump_points):
+                if not await wait_active(0, stop, pause):
+                    return False
+                if index:
+                    await asyncio.wait_for(location.set(*point), timeout=8)
+                status(f"跳點停留 · 第 {index + 1}/{len(jump_points)} 點 · {dwell_seconds:g} 秒")
+                if not await wait_active(dwell_seconds, stop, pause):
+                    return False
+            return True
         if hold:
             status("正在定點停留 · 按「停止並恢復」可結束")
             ticks = 0
@@ -111,8 +137,7 @@ async def play_route(location, first_point, segments, stop, status, *, hold=Fals
                 if stop.is_set():
                     return False
                 interval = min(1.0, duration - elapsed)
-                await asyncio.sleep(interval)
-                if stop.is_set():
+                if not await wait_active(interval, stop, pause):
                     return False
                 elapsed += interval
                 point = end if elapsed >= duration else interpolate(lat, lon, bearing, arc * elapsed / duration)
@@ -128,7 +153,7 @@ async def play_route(location, first_point, segments, stop, status, *, hold=Fals
             ) from error
 
 
-async def run_on_phone(action, points, segments, stop, status):
+async def run_on_phone(action, points, segments, stop, status, *, pause=None, mode="walk", dwell_seconds=10):
     from pymobiledevice3.exceptions import InvalidServiceError
     from pymobiledevice3.remote.userspace_tunnel import UserspaceRsdTunnel
     from pymobiledevice3.services.dvt.instruments.dvt_provider import DvtProvider
@@ -165,7 +190,11 @@ async def run_on_phone(action, points, segments, stop, status):
         if action == "clear":
             await asyncio.wait_for(location.clear(), timeout=8)
             return "已送出恢復定位指令。請在 Apple 地圖確認。"
-        finished = await play_route(location, points[0], segments, stop, status, hold=action == "hold")
+        finished = await play_route(
+            location, points[0], segments, stop, status, hold=action == "hold", pause=pause,
+            jump_points=points if action == "play" and mode == "jump" else None,
+            dwell_seconds=dwell_seconds,
+        )
         result = "路線結束" if finished else "已停止"
         return f"{result}。已送出恢復定位指令，請在 Apple 地圖確認。"
 
@@ -175,6 +204,7 @@ class RouteWindow:
         self.root = root
         self.messages = queue.SimpleQueue()
         self.stop = threading.Event()
+        self.pause = threading.Event()
         self.action = None
         self.route_map = None
         self.hold_map = None
@@ -182,12 +212,14 @@ class RouteWindow:
         self.closing = False
         self.status = tk.StringVar(value="請接上 iPhone，然後按「檢查連線」。")
         self.speed = tk.StringVar(value="18")
+        self.route_mode = tk.StringVar(value="walk")
+        self.dwell_seconds = tk.StringVar(value="10")
         self.hold_coordinates = tk.StringVar()
         self.buttons = {}
 
         root.title("iPhone 路線模擬器 v0.5")
-        root.geometry("450x470")
-        root.minsize(450, 470)
+        root.geometry("450x540")
+        root.minsize(450, 540)
         root.protocol("WM_DELETE_WINDOW", self.close)
         body = ttk.Frame(root, padding=8)
         body.pack(fill="both", expand=True)
@@ -218,15 +250,32 @@ class RouteWindow:
         self.add_button(files, "save", "儲存路線", self.save_route)
         self.add_button(files, "map", "地圖預覽", self.open_map)
 
+        mode_row = ttk.Frame(walking)
+        mode_row.pack(fill="x", pady=(4, 0))
+        self.mode_controls = [
+            ttk.Radiobutton(mode_row, text="走路", variable=self.route_mode, value="walk", command=self.update_mode),
+            ttk.Radiobutton(mode_row, text="跳點＋停留", variable=self.route_mode, value="jump", command=self.update_mode),
+        ]
+        for control in self.mode_controls:
+            control.pack(side="left", padx=(0, 5))
+        ttk.Label(mode_row, text="每點").pack(side="left")
+        self.dwell_entry = ttk.Combobox(mode_row, textvariable=self.dwell_seconds, values=(5, 10, 15, 30, 60), width=4)
+        self.dwell_entry.pack(side="left", padx=3)
+        ttk.Label(mode_row, text="秒").pack(side="left")
         settings = ttk.Frame(walking)
         settings.pack(fill="x", pady=(4, 0))
         ttk.Label(settings, text="速度").pack(side="left")
-        ttk.Entry(settings, textvariable=self.speed, width=5).pack(side="left", padx=4)
+        self.speed_entry = ttk.Entry(settings, textvariable=self.speed, width=5)
+        self.speed_entry.pack(side="left", padx=4)
         ttk.Label(settings, text="km/h").pack(side="left")
 
         play = ttk.Frame(settings)
         play.pack(side="left", padx=(8, 0))
         self.add_button(play, "play", "開始種花路線", lambda: self.start("play"))
+        self.add_button(play, "pause", "停留", self.pause_route)
+        self.add_button(play, "resume", "接著走", self.resume_route)
+        self.update_mode()
+        ttk.Label(walking, text="提醒：打開遊戲裡的種花開關", foreground="#64748b").pack(anchor="w", pady=(2, 0))
 
         hold = tk.LabelFrame(
             body, text="定點停留", foreground="#355f8c", borderwidth=0,
@@ -512,7 +561,41 @@ class RouteWindow:
         self.hold_coordinates.set(format_point(points[0]))
         return True
 
-    def validate_route(self, text, speed_text):
+    def update_mode(self):
+        busy = self.action is not None
+        jumping = self.route_mode.get() == "jump"
+        self.speed_entry.configure(state="disabled" if busy or jumping else "normal")
+        self.dwell_entry.configure(state="normal" if jumping and not busy else "disabled")
+        for control in self.mode_controls:
+            control.configure(state="disabled" if busy else "normal")
+        for key, enabled in (("pause", self.action == "play" and not self.pause.is_set() and not self.stop.is_set()),
+                             ("resume", self.action == "play" and self.pause.is_set() and not self.stop.is_set())):
+            self.set_button_state(self.buttons[key], "normal" if enabled else "disabled")
+
+    def pause_route(self):
+        if self.action == "play" and not self.stop.is_set():
+            self.pause.set()
+            self.update_mode()
+            self.status.set("已停留 · 保留目前位置與進度，按「接著走」繼續。")
+
+    def resume_route(self):
+        if self.action == "play" and not self.stop.is_set():
+            self.pause.clear()
+            self.update_mode()
+            self.status.set("已接著走 · 從原本進度繼續。")
+
+    def validate_route(self, text, speed_text, mode=None, dwell_text=None):
+        mode = self.route_mode.get() if mode is None else mode
+        if mode not in ("walk", "jump"):
+            raise ValueError("路線模式無效。")
+        if mode == "jump":
+            try:
+                seconds = float(self.dwell_seconds.get() if dwell_text is None else dwell_text)
+            except (TypeError, ValueError) as error:
+                raise ValueError("每點停留秒數請輸入數字。") from error
+            if not math.isfinite(seconds) or not 1 <= seconds <= 86400:
+                raise ValueError("每點停留請設定為 1～86400 秒。")
+            return parse_route(text, minimum_points=1, deduplicate=False), []
         points = parse_route(text)
         try:
             speed = float(speed_text)
@@ -551,7 +634,8 @@ class RouteWindow:
             return
         path = Path(filename)
         try:
-            write_json(path, {"coordinates": text, "speed_kmh": speed_text})
+            write_json(path, {"coordinates": text, "speed_kmh": speed_text,
+                              "mode": self.route_mode.get(), "dwell_seconds": self.dwell_seconds.get()})
         except OSError as error:
             messagebox.showerror("儲存失敗", str(error))
             return
@@ -572,7 +656,9 @@ class RouteWindow:
                 raise ValueError("找不到有效的座標資料。")
             text = data["coordinates"]
             speed_text = str(data.get("speed_kmh", ""))
-            self.validate_route(text, speed_text)
+            mode = data.get("mode", "walk")
+            dwell_text = str(data.get("dwell_seconds", "10"))
+            self.validate_route(text, speed_text, mode, dwell_text)
         except (OSError, ValueError) as error:
             messagebox.showerror("載入失敗", str(error))
             return
@@ -583,6 +669,9 @@ class RouteWindow:
         self.route.delete("1.0", "end")
         self.route.insert("1.0", text)
         self.speed.set(speed_text)
+        self.route_mode.set(mode)
+        self.dwell_seconds.set(dwell_text)
+        self.update_mode()
         self.status.set(f"已載入路線 · {path.name}")
         self.refresh_map(fit=True)
 
@@ -652,19 +741,24 @@ class RouteWindow:
                 return
         self.action = action
         self.stop.clear()
+        self.pause.clear()
         for button in self.buttons.values():
             self.set_button_state(button, "disabled")
         if action in ("play", "hold"):
             self.set_button_state(self.stop_button, "normal")
+        self.update_mode()
         self.status.set("正在連接 iPhone…")
-        threading.Thread(target=self.work, args=(action, points, segments), daemon=True).start()
+        mode = self.route_mode.get()
+        dwell = float(self.dwell_seconds.get()) if action == "play" and mode == "jump" else 10
+        threading.Thread(target=self.work, args=(action, points, segments, mode, dwell), daemon=True).start()
 
-    def work(self, action, points, segments):
+    def work(self, action, points, segments, mode, dwell):
         def send_status(text):
             self.messages.put(("status", text))
 
         try:
-            result = asyncio.run(run_on_phone(action, points, segments, self.stop, send_status))
+            result = asyncio.run(run_on_phone(action, points, segments, self.stop, send_status,
+                                             pause=self.pause, mode=mode, dwell_seconds=dwell))
         except Exception as error:
             self.messages.put(("error", f"{type(error).__name__}: {error}"))
         else:
@@ -672,6 +766,7 @@ class RouteWindow:
 
     def request_stop(self):
         self.stop.set()
+        self.update_mode()
         self.set_button_state(self.stop_button, "disabled")
         self.status.set("正在停止，請保持 iPhone 連線…")
 
@@ -688,13 +783,15 @@ class RouteWindow:
         while not self.messages.empty():
             kind, text = self.messages.get_nowait()
             if kind == "status":
-                if not self.stop.is_set():
+                if not self.stop.is_set() and not self.pause.is_set():
                     self.status.set(text)
                 continue
             self.action = None
+            self.pause.clear()
             self.set_button_state(self.stop_button, "disabled")
             for button in self.buttons.values():
                 self.set_button_state(button, "normal")
+            self.update_mode()
             if kind == "error":
                 self.closing = False
                 self.status.set("操作未完成。請依錯誤訊息檢查。")

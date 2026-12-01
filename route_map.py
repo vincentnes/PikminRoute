@@ -118,8 +118,10 @@ class RouteMap(tk.Toplevel):
             side="left", padx=6
         )
         if not single:
-            self.insert_button = ttk.Button(toolbar, text="在選取點後插入", style="RouteMap.TButton", command=self.prepare_insert)
+            self.insert_button = ttk.Button(toolbar, text="在此點後插入", style="RouteMap.TButton", command=self.prepare_insert)
             self.insert_button.pack(side="left", padx=(0, 6))
+            self.end_insert_button = ttk.Button(toolbar, text="結束插入", style="RouteMap.TButton", command=self.cancel_insert)
+            self.end_insert_button.pack(side="left", padx=(0, 6))
             self.delete_button = ttk.Button(toolbar, text="刪除選取點", style="RouteMap.TButton", command=self.delete_point)
             self.delete_button.pack(side="left")
         help_text = "點一下選定位置 · 拖曳底圖移動 · 滾輪縮放" if single else (
@@ -237,9 +239,10 @@ class RouteMap(tk.Toplevel):
         else:
             state = "normal" if self.selected is not None else "disabled"
             self.insert_button.configure(state=state)
+            self.end_insert_button.configure(state="normal" if self.insert_at is not None else "disabled")
             self.delete_button.configure(state=state)
             if self.insert_at is not None:
-                message = f"點地圖以插入第 {self.insert_at + 1} 點 · Esc 取消"
+                message = f"連續插入第 {self.insert_at + 1} 點 · 按「結束插入」或 Esc 結束"
             elif self.selected is not None:
                 message += f" · 選取第 {self.selected + 1} 點"
         self.status.set(message + warning)
@@ -316,22 +319,24 @@ class RouteMap(tk.Toplevel):
             else:
                 index = self.insert_at if self.insert_at is not None else len(points)
                 points.insert(index, point)
-            self.apply_edit(points, index)
+            self.apply_edit(points, index, continue_insert=clicked and self.insert_at is not None)
         self.draw()
 
-    def apply_edit(self, points, selected):
+    def apply_edit(self, points, selected, *, continue_insert=False):
         if self.on_edit(points):
             self.points = points
             self.selected = selected
-            self.insert_at = None
+            self.insert_at = selected + 1 if continue_insert else None
             if self.on_select is not None:
                 self.on_select(selected)
 
     def prepare_insert(self):
+        if self.selected is None:
+            return
         self.insert_at = self.selected + 1
         self.draw()
 
-    def cancel_insert(self, _event):
+    def cancel_insert(self, _event=None):
         self.insert_at = None
         self.draw()
 
