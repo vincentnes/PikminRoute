@@ -9,10 +9,11 @@ import re
 from tempfile import NamedTemporaryFile
 import time
 import tkinter as tk
-from tkinter import ttk
+from tkinter import ttk, messagebox
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 import webbrowser
+from sweep_route import generate_sweep
 
 
 TILE_SIZE = 256
@@ -108,6 +109,13 @@ class RouteMap(tk.Toplevel):
         self.on_edit = on_edit
         self.on_select = on_select
         self.single = single
+        self.execution = None
+        self.trace = []
+        self.locked = False
+        self.protected = 0
+        self.area = []
+        self.selecting_area = False
+        self.sweep_future = None
 
         toolbar = ttk.Frame(self, padding=6)
         toolbar.pack(fill="x")
@@ -124,10 +132,28 @@ class RouteMap(tk.Toplevel):
             self.end_insert_button.pack(side="left", padx=(0, 6))
             self.delete_button = ttk.Button(toolbar, text="刪除選取點", style="RouteMap.TButton", command=self.delete_point)
             self.delete_button.pack(side="left")
+            sweep = ttk.Frame(self, padding=(6, 0, 6, 4))
+            sweep.pack(fill="x")
+            self.area_button = ttk.Button(sweep, text="圈選掃區", command=self.begin_area)
+            self.area_button.pack(side="left")
+            self.undo_area_button = ttk.Button(sweep, text="撤回角點", command=self.undo_area)
+            self.undo_area_button.pack(side="left", padx=3)
+            ttk.Label(sweep, text="間距(m)").pack(side="left")
+            self.spacing = tk.StringVar(value="30")
+            ttk.Entry(sweep, textvariable=self.spacing, width=5).pack(side="left", padx=3)
+            self.sweep_direction = tk.StringVar(value="南北來回")
+            ttk.Combobox(sweep, textvariable=self.sweep_direction, values=("南北來回", "東西來回"), width=9, state="readonly").pack(side="left")
+            self.generate_button = ttk.Button(sweep, text="產生掃區路線", command=self.generate_area)
+            self.generate_button.pack(side="left", padx=3)
+            self.sweep_info = tk.StringVar(value="直線折返，不避開障礙、不返回起點；產生後可調整與儲存。")
+            ttk.Label(self, textvariable=self.sweep_info, padding=(6, 0, 6, 4), wraplength=780).pack(anchor="w")
         help_text = "點一下選定位置 · 拖曳底圖移動 · 滾輪縮放" if single else (
             "點空白處新增 · 點路標選取 · 拖曳路標移動 · 拖曳底圖移動"
         )
         ttk.Label(self, text=help_text, padding=(6, 0, 6, 5)).pack(anchor="w")
+        self.execution_text = tk.StringVar(value="藍線：規劃路線 · 綠線：已走路段 · 橘點：目前模擬位置")
+        if not single:
+            ttk.Label(self, textvariable=self.execution_text, padding=(6, 0, 6, 4), wraplength=780).pack(anchor="w")
         self.canvas = tk.Canvas(self, background="#e6ebee", highlightthickness=0)
         self.canvas.pack(fill="both", expand=True)
         footer = ttk.Frame(self, padding=4)
@@ -185,10 +211,13 @@ class RouteMap(tk.Toplevel):
         )
 
     def point_positions(self):
-        if not self.points:
+        return self.positions_for(self.points)
+
+    def positions_for(self, points):
+        if not points:
             return []
         scale, left, top = self.origin()
-        projected = self.projected_route(self.points)
+        projected = self.projected_route(points)
         offset = round(self.center[0] - projected[0][0])
         return [((x + offset) * scale - left, y * scale - top) for x, y in projected]
 
@@ -232,22 +261,66 @@ class RouteMap(tk.Toplevel):
             outline = "#f59e0b" if self.selected == index else "white"
             self.canvas.create_oval(x - radius, y - radius, x + radius, y + radius, fill=color, outline=outline, width=3)
             self.canvas.create_text(x, y, text=str(index + 1), fill="white")
+        if self.area:
+            positions = self.positions_for(self.area)
+            if len(positions) >= 3:
+                self.canvas.create_polygon(*positions, fill="", outline="#9333ea", width=2, dash=(5, 3))
+            elif len(positions) == 2:
+                self.canvas.create_line(*positions, fill="#9333ea", width=2)
+            for x,y in positions:
+                self.canvas.create_oval(x-4,y-4,x+4,y+4,fill="#9333ea",outline="white")
+        self.draw_execution()
         warning = " · 部分底圖無法載入" if visible & self.failed else ""
         message = f"{len(self.points)} 個路線點"
         if self.single:
             message = "已選定定點" if self.points else "尚未選定定點"
         else:
-            state = "normal" if self.selected is not None else "disabled"
-            self.insert_button.configure(state=state)
+            editable = not self.locked and not self.selecting_area
+            state = "normal" if editable and self.selected is not None and self.selected >= self.protected else "disabled"
+            insertable = editable and self.selected is not None and self.selected >= max(0, self.protected-1)
+            self.insert_button.configure(state="normal" if insertable else "disabled")
             self.end_insert_button.configure(state="normal" if self.insert_at is not None else "disabled")
             self.delete_button.configure(state=state)
+            sweep_allowed = not self.locked and not self.protected and not (self.execution and self.execution.get("active", True))
+            self.area_button.configure(state="normal" if sweep_allowed else "disabled")
+            self.generate_button.configure(state="normal" if sweep_allowed and self.sweep_future is None else "disabled")
+            self.undo_area_button.configure(state="normal" if self.selecting_area and self.area else "disabled")
             if self.insert_at is not None:
                 message = f"連續插入第 {self.insert_at + 1} 點 · 按「結束插入」或 Esc 結束"
             elif self.selected is not None:
                 message += f" · 選取第 {self.selected + 1} 點"
+            if self.selecting_area:
+                message = f"圈選中 · {len(self.area)} 個角點 · 點地圖加角點，完成後按「產生掃區路線」 · Esc 取消"
+            elif self.locked:
+                message += " · 路線執行中，僅可檢視"
         self.status.set(message + warning)
 
     def poll_tiles(self):
+        if self.sweep_future is not None and self.sweep_future.done():
+            future = self.sweep_future
+            self.sweep_future = None
+            try:
+                points = future.result()
+                distance = sum(math.hypot((b[0]-a[0])*111195,
+                    ((b[1]-a[1]+180)%360-180)*111195*math.cos(math.radians(a[0]))) for a,b in zip(points,points[1:]))
+                try:
+                    speed = self.get_sweep_speed() if hasattr(self, "get_sweep_speed") else 18
+                    if not math.isfinite(speed) or not .1 <= speed <= 100:
+                        speed = 18
+                except (ValueError, TypeError):
+                    speed = 18
+                self.sweep_info.set(f"掃區：{len(points)} 點 · 約 {distance/1000:.2f} 公里 · {speed:g} km/h 約 {distance/1000/speed*60:.1f} 分鐘（走路模式）")
+                if not self.locked and not self.protected and not (self.execution and self.execution.get("active", True)) and messagebox.askyesno("預覽掃區路線", f"產生 {len(points)} 個路標，約 {distance/1000:.2f} 公里。\n取代目前路線並顯示預覽嗎？", parent=self):
+                    if self.on_edit(points):
+                        self.points = points
+                        self.selected = None
+                        self.selecting_area = False
+                        self.insert_at = None
+                        self.execution = None
+                        self.trace = []
+            except Exception as error:
+                messagebox.showerror("無法產生掃區", str(error), parent=self)
+            self.draw()
         changed = False
         for key, future in list(self.pending.items()):
             if not future.done():
@@ -302,11 +375,20 @@ class RouteMap(tk.Toplevel):
         clicked = math.hypot(x - event.x, y - event.y) < 5
         if clicked:
             self.center = center
+        if self.selecting_area and clicked and not self.locked:
+            scale, left, top = self.origin()
+            if len(self.area) < 60:
+                self.area.append(unproject((left+event.x)/scale,(top+event.y)/scale))
+            self.draw()
+            return
         if clicked and marker is not None and self.insert_at is None:
             self.selected = marker
             if self.on_select is not None:
                 self.on_select(marker)
         elif clicked or marker is not None:
+            if self.locked or (marker is not None and not clicked and marker < self.protected):
+                self.draw()
+                return
             scale, left, top = self.origin()
             point = tuple(round(value, 7) for value in unproject((left + event.x) / scale, (top + event.y) / scale))
             points = self.points.copy()
@@ -323,6 +405,8 @@ class RouteMap(tk.Toplevel):
         self.draw()
 
     def apply_edit(self, points, selected, *, continue_insert=False):
+        if self.locked or points[:self.protected] != self.points[:self.protected]:
+            return
         if self.on_edit(points):
             self.points = points
             self.selected = selected
@@ -331,17 +415,87 @@ class RouteMap(tk.Toplevel):
                 self.on_select(selected)
 
     def prepare_insert(self):
-        if self.selected is None:
+        if self.locked or self.selected is None:
             return
         self.insert_at = self.selected + 1
         self.draw()
 
     def cancel_insert(self, _event=None):
         self.insert_at = None
+        self.selecting_area = False
+        self.area = []
         self.draw()
 
     def delete_point(self):
+        if self.locked or self.selected is None or self.selected < self.protected:
+            return
         points = self.points.copy()
         del points[self.selected]
         self.apply_edit(points, None)
         self.draw()
+
+    def set_execution(self, progress, trace, *, locked=False, protected=0):
+        self.execution = progress
+        self.trace = trace
+        changed = self.locked != locked or self.protected != protected
+        self.locked, self.protected = locked, protected
+        if progress:
+            text = f"已完成 {progress['completed']}/{progress['total']} 點"
+            if progress['completed'] < progress['total']:
+                text += f" · 目標第 {progress['target']+1} 點"
+                if progress.get('mode') == 'jump':
+                    text += f" · 停留剩 {math.ceil(progress['remaining'])} 秒"
+            if not progress.get('active', True):
+                text += " · 已結束，灰點為最後模擬位置"
+            elif progress.get('paused'):
+                text += " · 停留中，可檢視目前位置"
+            self.execution_text.set(text)
+        else:
+            self.execution_text.set("藍線：規劃路線 · 綠線：已走路段 · 橘點：目前模擬位置")
+        if locked:
+            self.insert_at = None
+            self.selecting_area = False
+        if changed:
+            self.draw(fetch=False)
+        else:
+            self.draw_execution()
+
+    def draw_execution(self):
+        self.canvas.delete("execution")
+        trace = self.positions_for(self.trace)
+        if len(trace) > 1:
+            self.canvas.create_line(*trace, fill="#16a34a", width=5, tags="execution")
+        if self.execution and self.execution["point"] is not None:
+            x,y = self.positions_for([self.execution["point"]])[0]
+            color = "#f97316" if self.execution.get("active", True) else "#64748b"
+            self.canvas.create_oval(x-9,y-9,x+9,y+9,fill=color,outline="white",width=3,tags="execution")
+
+    def begin_area(self):
+        if self.locked or self.protected or (self.execution and self.execution.get("active", True)):
+            return
+        self.area = []
+        self.selecting_area = True
+        self.insert_at = None
+        self.draw(fetch=False)
+
+    def undo_area(self):
+        if self.selecting_area and self.area:
+            self.area.pop()
+            self.draw(fetch=False)
+
+    def generate_area(self):
+        if self.locked or self.protected or self.sweep_future is not None or (self.execution and self.execution.get("active", True)):
+            return
+        try:
+            spacing = float(self.spacing.get())
+            if not math.isfinite(spacing) or not 1 <= spacing <= 1000:
+                raise ValueError("間距請輸入 1～1000 公尺。")
+            if len(self.area) < 3:
+                raise ValueError("請先按「圈選掃區」，再在地圖點選至少三個角點。")
+        except ValueError as error:
+            messagebox.showerror("請檢查掃區設定", str(error), parent=self)
+            return
+        direction = "north_south" if self.sweep_direction.get() == "南北來回" else "east_west"
+        self.sweep_future = self.workers.submit(generate_sweep, list(self.area), spacing, direction)
+        self.sweep_info.set("正在計算掃區路線…")
+        self.draw(fetch=False)

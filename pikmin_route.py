@@ -11,6 +11,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 from route_map import RouteMap
+from route_runtime import RouteSession
 
 
 def parse_route(value, *, minimum_points=2, deduplicate=True):
@@ -153,7 +154,7 @@ async def play_route(location, first_point, segments, stop, status, *, hold=Fals
             ) from error
 
 
-async def run_on_phone(action, points, segments, stop, status, *, pause=None, mode="walk", dwell_seconds=10):
+async def run_on_phone(action, points, segments, stop, status, *, pause=None, mode="walk", dwell_seconds=10, session=None):
     from pymobiledevice3.exceptions import InvalidServiceError
     from pymobiledevice3.remote.userspace_tunnel import UserspaceRsdTunnel
     from pymobiledevice3.services.dvt.instruments.dvt_provider import DvtProvider
@@ -190,11 +191,14 @@ async def run_on_phone(action, points, segments, stop, status, *, pause=None, mo
         if action == "clear":
             await asyncio.wait_for(location.clear(), timeout=8)
             return "已送出恢復定位指令。請在 Apple 地圖確認。"
-        finished = await play_route(
-            location, points[0], segments, stop, status, hold=action == "hold", pause=pause,
-            jump_points=points if action == "play" and mode == "jump" else None,
-            dwell_seconds=dwell_seconds,
-        )
+        if session is not None:
+            finished = await session.run(location, route_segments, interpolate)
+        else:
+            finished = await play_route(
+                location, points[0], segments, stop, status, hold=action == "hold", pause=pause,
+                jump_points=points if action == "play" and mode == "jump" else None,
+                dwell_seconds=dwell_seconds,
+            )
         result = "路線結束" if finished else "已停止"
         return f"{result}。已送出恢復定位指令，請在 Apple 地圖確認。"
 
@@ -205,6 +209,13 @@ class RouteWindow:
         self.messages = queue.SimpleQueue()
         self.stop = threading.Event()
         self.pause = threading.Event()
+        self.session = None
+        self.progress = None
+        self.travelled = []
+        self.running_points = []
+        self.drafting = False
+        self.pause_ready = False
+        self.progress_text = tk.StringVar(value="尚未開始路線")
         self.action = None
         self.route_map = None
         self.hold_map = None
@@ -217,9 +228,9 @@ class RouteWindow:
         self.hold_coordinates = tk.StringVar()
         self.buttons = {}
 
-        root.title("iPhone 路線模擬器 v0.5")
-        root.geometry("450x540")
-        root.minsize(450, 540)
+        root.title("iPhone 路線模擬器 v0.6")
+        root.geometry("450x610")
+        root.minsize(450, 610)
         root.protocol("WM_DELETE_WINDOW", self.close)
         body = ttk.Frame(root, padding=8)
         body.pack(fill="both", expand=True)
@@ -274,6 +285,12 @@ class RouteWindow:
         self.add_button(play, "play", "開始種花路線", lambda: self.start("play"))
         self.add_button(play, "pause", "停留", self.pause_route)
         self.add_button(play, "resume", "接著走", self.resume_route)
+        edit_actions = ttk.Frame(walking)
+        edit_actions.pack(fill="x", pady=(3, 0))
+        self.add_button(edit_actions, "edit_remaining", "修改剩餘路線", self.edit_remaining)
+        self.add_button(edit_actions, "apply_remaining", "套用並接著走", self.apply_remaining)
+        self.add_button(edit_actions, "cancel_remaining", "取消修改", self.cancel_remaining)
+        ttk.Label(walking, textvariable=self.progress_text, foreground="#355f8c").pack(anchor="w", pady=(2, 0))
         self.update_mode()
         ttk.Label(walking, text="提醒：打開遊戲裡的種花開關", foreground="#64748b").pack(anchor="w", pady=(2, 0))
 
@@ -371,6 +388,8 @@ class RouteWindow:
         scrollbar.configure(command=self.route.yview)
         horizontal.configure(command=self.route.xview)
         self.route.tag_configure("route-selected", background="#dbeafe")
+        self.route.tag_configure("route-completed", foreground="#2563eb")
+        self.route.tag_configure("route-target", background="#fef3c7")
         self.route.bind("<<Modified>>", self.route_text_changed)
         self.route.bind("<Configure>", lambda _: self.draw_line_numbers())
         self.route.bind("<ButtonRelease-1>", self.route_cursor_changed)
@@ -383,6 +402,7 @@ class RouteWindow:
 
     def transfer_route_editor(self, source):
         text = source.get("1.0", "end-1c")
+        self.route.configure(state="normal")
         if self.route.get("1.0", "end-1c") != text:
             self.route.edit_separator()
             self.route.replace("1.0", "end-1c", text)
@@ -393,6 +413,8 @@ class RouteWindow:
         self.route.edit_modified(False)
         self.draw_line_numbers()
         self.route_cursor_changed()
+        self.update_mode()
+        self.paint_progress()
 
     def toggle_editor(self):
         if self.editor_window is not None and self.editor_window.winfo_exists():
@@ -447,7 +469,9 @@ class RouteWindow:
         else:
             self.route_map.set_points(points, fit=True)
         self.route_map.lift()
+        self.route_map.get_sweep_speed = lambda: float(self.speed.get())
         self.route_cursor_changed()
+        self.sync_map_progress()
 
     def map_points(self):
         return parse_route(self.route.get("1.0", "end"), minimum_points=0, deduplicate=False)
@@ -460,6 +484,12 @@ class RouteWindow:
             self.refresh_map()
             self.draw_line_numbers()
             self.route_cursor_changed()
+            if not self.action:
+                self.progress = None
+                self.travelled = []
+                self.progress_text.set("路線已調整，尚未開始")
+            self.paint_progress()
+            self.sync_map_progress()
 
     def route_scrolled(self, scrollbar, first, last):
         scrollbar.set(first, last)
@@ -501,12 +531,16 @@ class RouteWindow:
         self.draw_line_numbers()
 
     def move_route_point(self, direction):
+        if self.action and not self.drafting:
+            return
         lines = self.route_line_indices()
         current = int(self.route.index("insert").split(".")[0])
         if current not in lines:
             return
         index = lines.index(current)
         target = index + direction
+        if self.drafting and self.progress and min(index, target) < self.progress["completed"]:
+            return
         if not 0 <= target < len(lines):
             return
         text = self.route.get("1.0", "end-1c").split("\n")
@@ -529,8 +563,16 @@ class RouteWindow:
         except ValueError:
             points = []
         self.route_map.set_points(points, fit=fit)
+        self.sync_map_progress()
 
     def apply_map_route(self, points):
+        if self.action and not self.drafting:
+            return False
+        if self.drafting and self.progress:
+            count = self.progress["completed"]
+            if points[:count] != self.running_points[:count]:
+                messagebox.showerror("已完成路段", "已完成路標不可移動、刪除或重新排序。", parent=self.route_map)
+                return False
         try:
             self.map_points()
         except ValueError as error:
@@ -569,20 +611,106 @@ class RouteWindow:
         for control in self.mode_controls:
             control.configure(state="disabled" if busy else "normal")
         for key, enabled in (("pause", self.action == "play" and not self.pause.is_set() and not self.stop.is_set()),
-                             ("resume", self.action == "play" and self.pause.is_set() and not self.stop.is_set())):
+                             ("resume", self.action == "play" and self.pause_ready and not self.drafting and not self.stop.is_set())):
             self.set_button_state(self.buttons[key], "normal" if enabled else "disabled")
+        if "edit_remaining" in self.buttons:
+            ready = self.action == "play" and self.pause_ready and not self.stop.is_set() and self.progress is not None and self.progress["point"] is not None
+            for key, enabled in (("edit_remaining", ready and not self.drafting),
+                                 ("apply_remaining", ready and self.drafting),
+                                 ("cancel_remaining", ready and self.drafting)):
+                self.set_button_state(self.buttons[key], "normal" if enabled else "disabled")
+        editable = not busy or self.drafting
+        self.route.configure(state="normal" if editable else "disabled")
+        for key in ("up", "down", "clear_route"):
+            self.set_button_state(self.buttons[key], "normal" if editable and (key != "clear_route" or not busy) else "disabled")
+        if busy:
+            for key in ("map", "detach"):
+                self.set_button_state(self.buttons[key], "normal")
+        self.sync_map_progress()
 
     def pause_route(self):
         if self.action == "play" and not self.stop.is_set():
             self.pause.set()
+            self.pause_ready = False
             self.update_mode()
-            self.status.set("已停留 · 保留目前位置與進度，按「接著走」繼續。")
+            self.status.set("正在停留，等待目前定位指令完成…")
 
     def resume_route(self):
-        if self.action == "play" and not self.stop.is_set():
+        if self.action == "play" and self.pause_ready and not self.drafting and not self.stop.is_set():
             self.pause.clear()
+            self.pause_ready = False
             self.update_mode()
             self.status.set("已接著走 · 從原本進度繼續。")
+
+    def paint_progress(self, *, follow=False):
+        self.route.tag_remove("route-completed", "1.0", "end")
+        self.route.tag_remove("route-target", "1.0", "end")
+        if not self.progress:
+            return
+        lines = self.route_line_indices()
+        for line in lines[:self.progress["completed"]]:
+            self.route.tag_add("route-completed", f"{line}.0", f"{line}.end")
+        target = self.progress["target"]
+        if target < len(lines):
+            line = lines[target]
+            self.route.tag_add("route-target", f"{line}.0", f"{line}.end+1c")
+            self.route.tag_raise("route-target")
+            if follow and not self.drafting:
+                self.route.see(f"{line}.0")
+
+    def sync_map_progress(self):
+        if self.route_map is not None and self.route_map.winfo_exists():
+            self.route_map.set_execution(self.progress, self.travelled,
+                locked=bool(self.action and not self.drafting),
+                protected=self.progress["completed"] if self.drafting and self.progress else 0)
+
+    def edit_remaining(self):
+        if self.action != "play" or not self.pause_ready:
+            return
+        self.drafting = True
+        self.update_mode()
+        self.status.set("修改未走路標後按「套用並接著走」；已完成的藍字路標保留。")
+        self.open_map()
+
+    def set_route_points(self, points):
+        self.route.configure(state="normal")
+        self.route.replace("1.0", "end-1c", "\n".join(map(format_point, points)))
+        self.route.edit_modified(False)
+        self.route.edit_reset()
+        self.draw_line_numbers()
+        self.refresh_map()
+        self.paint_progress()
+
+    def cancel_remaining(self):
+        if not self.drafting:
+            return
+        self.set_route_points(self.running_points)
+        self.drafting = False
+        self.update_mode()
+        self.status.set("已取消修改，仍停留原位；按「接著走」沿原路線繼續。")
+
+    def apply_remaining(self):
+        if not self.drafting or not self.pause_ready or self.session is None:
+            return
+        try:
+            points = self.map_points()
+            count = self.progress["completed"]
+            if points[:count] != self.running_points[:count]:
+                raise ValueError("已完成的藍字路標不可變更，請只修改後面的路標。")
+            if len(points) <= count:
+                raise ValueError("請保留至少一個尚未完成的路標。")
+            if self.session.mode == "walk":
+                list(route_segments([self.progress["point"]] + points[count:], self.session.speed))
+        except ValueError as error:
+            messagebox.showerror("無法套用", str(error), parent=self.root)
+            return
+        self.running_points = points
+        self.session.commands.put(points)
+        self.drafting = False
+        self.pause_ready = False
+        self.pause.clear()
+        self.update_mode()
+        self.status.set("已套用剩餘路線，從停留位置接著走。")
 
     def validate_route(self, text, speed_text, mode=None, dwell_text=None):
         mode = self.route_mode.get() if mode is None else mode
@@ -596,7 +724,7 @@ class RouteWindow:
             if not math.isfinite(seconds) or not 1 <= seconds <= 86400:
                 raise ValueError("每點停留請設定為 1～86400 秒。")
             return parse_route(text, minimum_points=1, deduplicate=False), []
-        points = parse_route(text)
+        points = parse_route(text, deduplicate=False)
         try:
             speed = float(speed_text)
         except (TypeError, ValueError) as error:
@@ -742,6 +870,19 @@ class RouteWindow:
         self.action = action
         self.stop.clear()
         self.pause.clear()
+        self.pause_ready = False
+        self.drafting = False
+        if action == "play":
+            self.progress = None
+            self.travelled = []
+            self.running_points = list(points)
+            self.paint_progress()
+            self.progress_text.set("正在連接，尚未送出模擬座標")
+            self.session = RouteSession(points, self.route_mode.get(), float(self.speed.get()) if self.route_mode.get() == "walk" else 18,
+                float(self.dwell_seconds.get()) if self.route_mode.get() == "jump" else 10,
+                self.stop, self.pause, lambda kind, value: self.messages.put((kind, value)))
+        else:
+            self.session = None
         for button in self.buttons.values():
             self.set_button_state(button, "disabled")
         if action in ("play", "hold"):
@@ -758,13 +899,15 @@ class RouteWindow:
 
         try:
             result = asyncio.run(run_on_phone(action, points, segments, self.stop, send_status,
-                                             pause=self.pause, mode=mode, dwell_seconds=dwell))
+                                             pause=self.pause, mode=mode, dwell_seconds=dwell, session=self.session))
         except Exception as error:
             self.messages.put(("error", f"{type(error).__name__}: {error}"))
         else:
             self.messages.put(("done", result))
 
     def request_stop(self):
+        if self.drafting:
+            self.cancel_remaining()
         self.stop.set()
         self.update_mode()
         self.set_button_state(self.stop_button, "disabled")
@@ -782,12 +925,43 @@ class RouteWindow:
     def poll(self):
         while not self.messages.empty():
             kind, text = self.messages.get_nowait()
+            if kind == "progress":
+                self.progress = text
+                if text["moved"] and (not self.travelled or self.travelled[-1] != text["point"]):
+                    if len(self.travelled) >= 2:
+                        a,b,c = self.travelled[-2],self.travelled[-1],text["point"]
+                        ux,uy = b[0]-a[0],(b[1]-a[1]+180)%360-180
+                        vx,vy = c[0]-b[0],(c[1]-b[1]+180)%360-180
+                        if ux*vx+uy*vy > 0 and abs(ux*vy-uy*vx) <= .0001*math.hypot(ux,uy)*math.hypot(vx,vy):
+                            self.travelled.pop()
+                    self.travelled.append(text["point"])
+                if text["paused"] and self.pause.is_set() and not self.stop.is_set():
+                    self.pause_ready = True
+                    self.status.set("已停留，可修改剩餘路線，或按「接著走」。")
+                    self.update_mode()
+                target = min(text["target"] + 1, text["total"])
+                label = f"已完成 {text['completed']}/{text['total']} 點"
+                if text["completed"] < text["total"]:
+                    label += f" · 第 {target} 點"
+                    if self.session and self.session.mode == "jump":
+                        label += f" 停留剩 {math.ceil(text['remaining'])} 秒"
+                if self.pause.is_set():
+                    label += " · 停留中"
+                self.progress_text.set(label)
+                self.paint_progress(follow=True)
+                self.sync_map_progress()
+                continue
             if kind == "status":
                 if not self.stop.is_set() and not self.pause.is_set():
                     self.status.set(text)
                 continue
             self.action = None
             self.pause.clear()
+            self.pause_ready = False
+            self.drafting = False
+            if self.progress:
+                self.progress["active"] = False
+                self.progress_text.set(self.progress_text.get() + " · 已結束模擬")
             self.set_button_state(self.stop_button, "disabled")
             for button in self.buttons.values():
                 self.set_button_state(button, "normal")
